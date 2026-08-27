@@ -8,6 +8,13 @@ import {
 import { getOrcaManagedCodexHomePath, getSystemCodexHomePath } from './codex-home-paths'
 import { rewriteRelativePathConfigValues } from './codex-config-path-reference-rewrite'
 import { normalizeDeprecatedCodexHookFeatureFlag } from './config-toml-deprecated-hook-flag'
+import {
+  createTomlLineScanState,
+  getTomlTableHeader,
+  isTomlStructuralLine,
+  parseTomlStringValue,
+  updateTomlLineScanState
+} from './config-toml-line-scan'
 import { parseWslUncPath } from '../../shared/wsl-paths'
 import {
   promoteCodexRuntimeSettingsToSystem,
@@ -30,8 +37,62 @@ import {
   stripRuntimeOwnedTomlSections
 } from './config-toml-runtime-owned-sections'
 
+type ManagedCodexHomeMirror = CodexSettingsPromotionHomes & {
+  modelProvider?: string
+}
+
+export function rewriteCodexTopLevelModelProvider(config: string, provider: string): string {
+  const trimmedProvider = provider.trim()
+  if (!trimmedProvider) {
+    throw new Error('Codex model provider must not be empty')
+  }
+
+  let state = createTomlLineScanState()
+  let lineOffset = 0
+  for (const line of config.split('\n')) {
+    if (isTomlStructuralLine(state)) {
+      if (getTomlTableHeader(line)) {
+        break
+      }
+      const valueOffset = getModelProviderValueOffset(line)
+      if (valueOffset !== null) {
+        const parsed = parseTomlStringValue(config, lineOffset + valueOffset)
+        if (parsed) {
+          return `${config.slice(0, parsed.start)}${JSON.stringify(trimmedProvider)}${config.slice(parsed.end)}`
+        }
+      }
+    }
+    state = updateTomlLineScanState(state, line)
+    lineOffset += line.length + 1
+  }
+
+  return config
+}
+
+function getModelProviderValueOffset(line: string): number | null {
+  let index = 0
+  while (line[index] === ' ' || line[index] === '\t') {
+    index += 1
+  }
+
+  if (line.startsWith('model_provider', index)) {
+    index += 'model_provider'.length
+  } else if (line.startsWith('"model_provider"', index)) {
+    index += '"model_provider"'.length
+  } else if (line.startsWith("'model_provider'", index)) {
+    index += "'model_provider'".length
+  } else {
+    return null
+  }
+
+  while (line[index] === ' ' || line[index] === '\t') {
+    index += 1
+  }
+  return line[index] === '=' ? index + 1 : null
+}
+
 export function syncSystemConfigIntoManagedCodexHome(
-  homes: CodexSettingsPromotionHomes = {
+  homes: ManagedCodexHomeMirror = {
     runtimeHomePath: getOrcaManagedCodexHomePath(),
     systemHomePath: getSystemCodexHomePath()
   }
@@ -155,7 +216,7 @@ type CodexConfigMirrorResult =
   | { status: 'mirrored'; preservedConflictKeys: ReadonlySet<string> }
 
 function syncSystemConfigIntoManagedCodexHomeUnsafe(
-  { runtimeHomePath, systemHomePath, systemConfigDir }: CodexSettingsPromotionHomes,
+  { runtimeHomePath, systemHomePath, systemConfigDir, modelProvider }: ManagedCodexHomeMirror,
   promotionPlan: CodexSettingsPromotionPlan
 ): CodexConfigMirrorResult {
   const systemConfigPath = join(systemHomePath, 'config.toml')
@@ -188,12 +249,16 @@ function syncSystemConfigIntoManagedCodexHomeUnsafe(
   if (!runtimeConfigExists) {
     writeFileAtomically(
       runtimeConfigPath,
-      prepareSystemConfigForFreshRuntimeMirror(rawSystemConfig, sourceConfigDir)
+      prepareSystemConfigForFreshRuntimeMirror(rawSystemConfig, sourceConfigDir, modelProvider)
     )
     return { status: 'mirrored', preservedConflictKeys: new Set() }
   }
 
-  const systemConfig = prepareSystemConfigForRuntimeMirror(rawSystemConfig, sourceConfigDir)
+  const systemConfig = prepareSystemConfigForRuntimeMirror(
+    rawSystemConfig,
+    sourceConfigDir,
+    modelProvider
+  )
   // Why: reuse the bytes already observed above rather than re-reading. A second
   // read could succeed where the first failed and re-open the gap this closes.
   const runtimeConfig = runtimeConfigObservation.value
@@ -218,11 +283,16 @@ export function resolveCodexConfigMirrorSourceDirectory(
   )
 }
 
-function prepareSystemConfigForRuntimeMirror(config: string, systemConfigDir: string): string {
-  return rewriteRelativePathConfigValues(
+function prepareSystemConfigForRuntimeMirror(
+  config: string,
+  systemConfigDir: string,
+  modelProvider?: string
+): string {
+  const prepared = rewriteRelativePathConfigValues(
     normalizeDeprecatedCodexHookFeatureFlag(config),
     systemConfigDir
   )
+  return modelProvider ? rewriteCodexTopLevelModelProvider(prepared, modelProvider) : prepared
 }
 
 // Why: trust blocks reference a hooks.json path, so system-home hook trust
@@ -231,9 +301,12 @@ function prepareSystemConfigForRuntimeMirror(config: string, systemConfigDir: st
 // Linux-side ~/.codex the config resolves against inside the distro.
 export function prepareSystemConfigForFreshRuntimeMirror(
   config: string,
-  systemConfigDir: string
+  systemConfigDir: string,
+  modelProvider?: string
 ): string {
-  return stripRuntimeOwnedTomlSections(prepareSystemConfigForRuntimeMirror(config, systemConfigDir))
+  return stripRuntimeOwnedTomlSections(
+    prepareSystemConfigForRuntimeMirror(config, systemConfigDir, modelProvider)
+  )
 }
 
 function mergeSystemCodexConfigIntoRuntime(runtimeConfig: string, systemConfig: string): string {

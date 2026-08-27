@@ -25,6 +25,7 @@ vi.mock('node:os', async () => {
 
 import {
   prepareSystemConfigForFreshRuntimeMirror,
+  rewriteCodexTopLevelModelProvider,
   resolveCodexConfigMirrorSourceDirectory,
   syncSystemConfigIntoLegacySharedCodexHome,
   syncSystemConfigIntoManagedCodexHome
@@ -73,6 +74,25 @@ afterEach(() => {
 })
 
 describe('syncSystemConfigIntoManagedCodexHome', () => {
+  it('overrides a custom system provider for an OAuth managed home', () => {
+    const config = [
+      'model_provider = "runsystem"',
+      'model = "gpt-5.5"',
+      '',
+      '[model_providers.runsystem]',
+      'name = "RunSystem"',
+      'base_url = "https://code.runagent.click"',
+      ''
+    ].join('\n')
+
+    expect(rewriteCodexTopLevelModelProvider(config, 'openai')).toContain(
+      'model_provider = "openai"'
+    )
+    expect(rewriteCodexTopLevelModelProvider(config, 'openai')).toContain(
+      '[model_providers.runsystem]'
+    )
+  })
+
   it('seeds a missing runtime config without copying system hook trust', () => {
     writeFileSync(
       getSystemConfigPath(),

@@ -165,7 +165,7 @@ describe('CodexAccountService config sync', () => {
     expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 
-  it('rejects OAuth account add when canonical config pins a custom provider', async () => {
+  it('adds an OAuth account while preserving a custom system provider', async () => {
     vi.resetModules()
 
     const canonicalConfigPath = join(testState.fakeHomeDir, '.codex', 'config.toml')
@@ -181,7 +181,34 @@ describe('CodexAccountService config sync', () => {
     ].join('\n')
     writeFileSync(canonicalConfigPath, canonicalConfig, 'utf-8')
 
-    const spawnMock = vi.fn()
+    const spawnMock = vi.fn(
+      (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+        const loginHome = options.env.CODEX_HOME
+        expect(loginHome).toBeTruthy()
+        expect(readFileSync(join(loginHome!, 'config.toml'), 'utf-8')).toContain(
+          'model_provider = "openai"'
+        )
+        expect(readFileSync(join(loginHome!, 'config.toml'), 'utf-8')).toContain(
+          '[model_providers.codex-lb]'
+        )
+
+        const child = new EventEmitter() as EventEmitter & {
+          stdout: PassThrough
+          stderr: PassThrough
+          kill: () => void
+        }
+        child.stdout = new PassThrough()
+        child.stderr = new PassThrough()
+        child.kill = vi.fn()
+        writeFileSync(
+          join(loginHome!, 'auth.json'),
+          createCodexAuthJson('oauth@example.com', 'provider-account-1', 'refresh-token'),
+          'utf-8'
+        )
+        queueMicrotask(() => child.emit('close', 0))
+        return child
+      }
+    )
     vi.doMock('node:crypto', () => ({ randomUUID: () => 'account-id-for-test' }))
     vi.doMock('node:child_process', () => ({ execFileSync: vi.fn(), spawn: spawnMock }))
 
@@ -197,16 +224,10 @@ describe('CodexAccountService config sync', () => {
         runtimeHome as never
       )
 
-      await expect(service.addAccount()).rejects.toThrow(
-        'Orca cannot add a Codex OAuth account while ~/.codex/config.toml pins the custom provider "codex-lb". Keep using the system-default account for this provider, or remove model_provider (or set it to "openai") before adding an OAuth account. Orca left your config unchanged.'
-      )
+      await service.addAccount()
 
-      expect(spawnMock).not.toHaveBeenCalled()
-      expect(store.updateSettings).not.toHaveBeenCalled()
-      expect(runtimeHome.syncForCurrentSelection).not.toHaveBeenCalled()
-      expect(existsSync(join(testState.userDataDir, 'codex-accounts', 'account-id-for-test'))).toBe(
-        false
-      )
+      expect(spawnMock).toHaveBeenCalledTimes(1)
+      expect(store.getSettings().codexManagedAccounts).toHaveLength(1)
       expect(readFileSync(canonicalConfigPath, 'utf-8')).toBe(canonicalConfig)
     } finally {
       vi.doUnmock('node:crypto')
